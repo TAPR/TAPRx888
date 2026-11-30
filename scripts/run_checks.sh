@@ -52,17 +52,49 @@ else
   note "- ⚠️ ERC: violations found (errors and/or warnings; see reports/erc.rpt)"; fail=1
 fi
 
-# --- DRC (gate) ---------------------------------------------------------------
+# --- DRC: design (gate) -------------------------------------------------------
 # Board design settings (.kicad_pro) + custom rules (TAPRX-888.kicad_dru).
-# --refill-zones is REQUIRED: without it kicad-cli runs against the SAVED zone
-# fill and silently skips every pour-dependent check (solder-mask bridges,
-# copper-to-zone clearance). No --save-board, so the refill is transient and the
-# committed board is untouched. Full report incl. warnings; non-gating while
-# ENFORCE=false.
+# --refill-zones checks the design against a FRESH fill, so this answers "is the
+# design correct once zones are filled?". No --save-board, so the refill is
+# transient and the committed board is untouched. Full report incl. warnings;
+# non-gating while ENFORCE=false.
+# Exporters plot the SAVED fill and never refill, which is why releases refill
+# explicitly before plotting (see the refilled-copy block below).
 if kicad-cli pcb drc "$PCB" -o reports/drc.rpt --refill-zones --schematic-parity --exit-code-violations; then
-  note "- ✅ DRC: no violations"
+  note "- ✅ DRC (design, refilled zones): no violations"
 else
-  note "- ⚠️ DRC: violations found (errors and/or warnings; see reports/drc.rpt)"; fail=1
+  note "- ⚠️ DRC (design, refilled zones): violations found (errors and/or warnings; see reports/drc.rpt)"; fail=1
+fi
+
+# --- Refilled copy: what a release ships --------------------------------------
+# Releases refill zones before plotting (scripts/build_release.sh), so the fab
+# never sees a stale fill. Mirror that here on a throwaway copy (the committed
+# board is never modified, so this is safe to run locally): refill + save, then
+# copper-DRC and plot the gerbers from that copy -- the same file a release would
+# DRC and plot. Board settings/rules come from the .kicad_pro/.kicad_dru copied
+# alongside it.
+FAB="$(mktemp -d)"
+trap 'rm -rf "$FAB"' EXIT
+cp "$PCB" TAPRX-888.kicad_pro TAPRX-888.kicad_dru "$FAB"/
+FABPCB="$FAB/$(basename "$PCB")"
+if kicad-cli pcb drc "$FABPCB" --refill-zones --save-board -o "$FAB/refill.rpt" >/dev/null; then
+  # Copper DRC on the refilled copy, errors only (the release's hard gate).
+  if bash scripts/check_fab_copper.sh "$FABPCB" reports/drc_copper.rpt; then
+    note "- ✅ Copper DRC (refilled, as a release would ship): no errors"
+  else
+    note "- ❌ Copper DRC (refilled): errors -- a release would be BLOCKED (see reports/drc_copper.rpt)"; fail=1
+  fi
+  # Stale-fill notice: informational only, never gates. Releases refill anyway;
+  # this just tells the designer the committed file no longer shows the copper
+  # that will ship (something moved after the last refill).
+  if python3 scripts/zone_fill_diff.py "$PCB" "$FABPCB" > reports/zone_fill_diff.txt; then
+    note "- ✅ Zone fill: committed fill is current"
+  else
+    note "- ⚠️ Zone fill: committed fill is stale (releases refill automatically; refill (B) + save to see the shipped copper in KiCad -- see reports/zone_fill_diff.txt)"
+  fi
+else
+  note "- ❌ Zone refill failed -- copper DRC and gerbers not produced"; fail=1
+  FABPCB=""
 fi
 
 # --- BOM completeness (gate) --------------------------------------------------
@@ -81,10 +113,14 @@ fi
 # --- Artifacts (never gate) ---------------------------------------------------
 kicad-cli sch export pdf "$SCH" -o reports/TAPRX-888-schematic.pdf \
   || note "- ⚠️ schematic PDF export failed"
-kicad-cli pcb export gerbers "$PCB" -o reports/gerbers/ \
-  || note "- ⚠️ gerber export failed"
-kicad-cli pcb export drill "$PCB" -o reports/gerbers/ \
-  || note "- ⚠️ drill export failed"
+# Gerbers/drill from the REFILLED copy, so the artifact is the copper a release
+# would ship (not a possibly stale saved fill).
+if [ -n "$FABPCB" ]; then
+  kicad-cli pcb export gerbers "$FABPCB" -o reports/gerbers/ \
+    || note "- ⚠️ gerber export failed"
+  kicad-cli pcb export drill "$FABPCB" -o reports/gerbers/ \
+    || note "- ⚠️ drill export failed"
+fi
 
 # --- 3D models + STEP/render (structure gates; STEP built from vendored models) -
 # check_3d_models GATES on structure: no legacy refs survive the remap, every
@@ -147,6 +183,8 @@ fi
 # --- Report detail (echoed to the collapsed run log) --------------------------
 emit_report "ERC report (erc.rpt)" reports/erc.rpt
 emit_report "DRC report (drc.rpt)" reports/drc.rpt
+emit_report "Copper DRC, refilled (drc_copper.rpt)" reports/drc_copper.rpt
+emit_report "Zone fill staleness (zone_fill_diff.txt)" reports/zone_fill_diff.txt
 emit_report "BOM completeness (bom_check.txt)" reports/bom_check.txt
 emit_report "3D model check (check_3d_models.txt)" reports/check_3d_models.txt
 # The STEP/render command logs are process noise, not review outputs: echo them
