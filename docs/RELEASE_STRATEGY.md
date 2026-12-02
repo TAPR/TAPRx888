@@ -33,6 +33,30 @@ CI lanes:
 - **`mechanical-ci`** / reusable **`mechanical-build`** — mechanical assembly +
   Pages viewer for `design`/`dev-*` (`dev` is handled by `dev-release`).
 
+### Zone fills: releases always refill
+
+KiCad exporters (kicad-cli and KiBot) plot the zone fill **saved** in the
+`.kicad_pcb`; they never refill. v0.14 shipped a stale fill this way — vias and
+tracks moved in 6efdf18 after the last refill, leaving +3V3↔GND and signal↔GND
+shorts in the released gerbers while the (refilled) CI DRC passed. So:
+
+- **Releases refill.** `scripts/build_release.sh` (used by `dev-release` and
+  `main-release`) refills every zone into its ephemeral checkout right after
+  provenance injection, runs a copper DRC on that refilled file
+  (`scripts/check_fab_copper.sh`, errors only, a **hard gate regardless of
+  `ENFORCE`**), and generates every output from that same file. The board that
+  passed DRC is byte-for-byte the board that is plotted. The designer never has
+  to remember to press B for a release to be correct.
+- **`dev-checks` mirrors it** on a throwaway refilled copy: the design DRC
+  (`reports/drc.rpt`), the copper DRC a release would gate on
+  (`reports/drc_copper.rpt`, follows `ENFORCE`), and the gerber artifacts are all
+  from refilled copper.
+- **Stale-fill notice (warning only).** `scripts/zone_fill_diff.py` compares the
+  committed fill with a fresh one (`reports/zone_fill_diff.txt`). A stale fill no
+  longer affects what ships; the warning just says the committed file doesn't
+  show the shipped copper — refill (B) and save to see it in KiCad. Small diffs
+  can also come from a different KiCad 10.0.x than CI's 10.0.4.
+
 ## Versioning
 
 **`main` = production spins (whole majors); `dev` = the minors between.** `dev`'s
